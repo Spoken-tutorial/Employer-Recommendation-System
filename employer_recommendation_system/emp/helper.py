@@ -1,12 +1,12 @@
 from spoken.models import EventTestStatus, Participant, SpokenUser, TestAttendance, Test
 from .models import JobShortlist, Job,STATUS
 from spoken.models import FossMdlCourses, SpokenCity, SpokenState, InstituteType,FossCategory
-import pandas as pd
 import datetime
+from functools import wraps
 from spoken.helper import is_spk_student_role, is_ILW
 from django.conf import settings
+from django.contrib.auth.views import redirect_to_login
 from django.core.exceptions import PermissionDenied
-from django.utils.functional import wraps
 from django.utils import timezone
 from moodle.models import MdlUser, MdlQuizGrades, MdlQuiz
 
@@ -33,6 +33,15 @@ ACTIVE = 1
 APPLIED = 0 # student has applied but not yet shortlisted by HR Manager
 APPLIED_SHORTLISTED = 1 # student has applied & shortlisted by HR Manager
 
+def get_ids(values):
+    """All numbers in values like 5, '5', '12,13', '' or None (fields of Job)."""
+    ids = set()
+    for value in values:
+        for part in str(value).split(','):
+            if part.strip().isdecimal():
+                ids.add(int(part))
+    return ids
+
 def is_student(user): # check for any student role
     return list(set(['STUDENT','STUDENT_ILW']).intersection([x.name for x in user.groups.all()]))
 
@@ -51,7 +60,10 @@ def has_fossee_role(student):
 def check_student(view_func):
     @wraps(view_func)
     def inner(request,pk, *args, **kwargs):
-        if request.user.student.id!=int(pk):
+        if not request.user.is_authenticated:
+            return redirect_to_login(request.get_full_path())
+        student = getattr(request.user,'student',None)
+        if not student or str(student.id)!=str(pk):
             raise PermissionDenied()
         return view_func(request,pk, *args, **kwargs)
     return inner
@@ -59,10 +71,12 @@ def check_student(view_func):
 def check_student_job(view_func):
     @wraps(view_func)
     def inner(request,pk,job, *args, **kwargs):
-        student = request.user.student
-        job_obj = Job.objects.get(id=job)
-        jobs = get_recommended_jobs(student)
-        if student.id!=int(pk) or not job_obj in jobs:
+        if not request.user.is_authenticated:
+            return redirect_to_login(request.get_full_path())
+        student = getattr(request.user,'student',None)
+        if not student or str(student.id)!=str(pk):
+            raise PermissionDenied()
+        if not job in [x.id for x in get_recommended_jobs(student)]:
             raise PermissionDenied()
         return view_func(request,pk,job, *args, **kwargs)
     return inner
@@ -70,7 +84,7 @@ def check_student_job(view_func):
 def check_user(view_func):
     @wraps(view_func)
     def inner(request,pk, *args, **kwargs):
-        if request.user.id!=int(pk):
+        if str(request.user.id)!=str(pk):
             raise PermissionDenied()
         return view_func(request,pk, *args, **kwargs)
     return inner
@@ -146,8 +160,8 @@ def fetch_ta_scores(student):
                     foss = test.foss
                     scores.append({'foss': foss.id,
                                 'name':foss.foss,'grade':item.mdlgrade,'quiz':item.mdlquiz_id,'mdl':item,'updated':item.created})
-            except:
-                print("Test does not exist")
+            except (Test.DoesNotExist, FossCategory.DoesNotExist):
+                pass
         scores = unique_foss_scores(scores)
     return scores
 
@@ -157,7 +171,7 @@ def get_participant(student):
     try:
         participant = Participant.objects.get(user=student.spk_usr_id)
     except Participant.DoesNotExist:
-        print(f"{student} : Not an ILW student")
+        pass # not an ILW student
     except Participant.MultipleObjectsReturned:
         participants = Participant.objects.filter(user=student.spk_usr_id)
         for participant in participants:

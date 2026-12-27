@@ -2,14 +2,25 @@ from django.contrib.auth.models import User
 from spoken.models import SpokenUser, SpokenStudent, TestAttendance, Profile, SpokenUserGroup,Participant
 from moodle.models import MdlUser
 import hashlib
+import logging
 from django.contrib.auth.hashers import make_password
 
+logger = logging.getLogger(__name__)
+
 def is_jrs_user(email):
-    try:
-        return User.objects.get(email=email)
-    except Exception as e:
-        print(f"Exception : {e}")
-        return None
+    users = list(User.objects.filter(email=email).order_by('id'))
+    for user in users: # normally there is only one
+        if user.username.lower() == email.lower():
+            return user
+    return users[0] if users else None
+
+def spk_user_of(jrs_user):
+    """Account on the main site for a user of the job site, or None."""
+    users = list(SpokenUser.objects.filter(email=jrs_user.email))
+    if len(users) > 1: # several accounts with this address: only the one of the student record
+        student = getattr(jrs_user, 'student', None)
+        users = [u for u in users if student and u.id == student.spk_usr_id]
+    return users[0] if users else None
 
 def pwd_exists(email):
     return User.objects.filter(email=email)[0].password
@@ -22,7 +33,7 @@ def is_spk_user(email):
     if not result:
         return None
     if len(result) > 1:
-        print("Found multiple users; mail web-team & the user .& display relevant message")
+        logger.warning("several accounts on the main site with the same address: ids %s", [u.id for u in result])
     else:
         return result[0]
 

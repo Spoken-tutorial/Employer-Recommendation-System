@@ -1,5 +1,5 @@
 from django.db.models import Count,Case, When, Value, IntegerField
-from django.shortcuts import render
+from django.shortcuts import render, get_object_or_404
 from django.views.generic.edit import CreateView,ModelFormMixin,UpdateView
 from django.views.generic.list import ListView
 from django.views.generic.base import TemplateView
@@ -10,6 +10,7 @@ from django.contrib.auth.decorators import user_passes_test
 from django.utils.decorators import method_decorator
 from emp.helper import is_manager
 from django.core.exceptions import PermissionDenied
+from django.http import Http404
 from django.views.generic.base import View
 from spoken.models import SpokenStudent, StudentBatch, StudentMaster, TestAttendance, SpokenState, SpokenCity, FossCategory
 from emp.models import Degree, Discipline
@@ -25,8 +26,6 @@ class EventCreateView(CreateView):
         return reverse('event-detail', kwargs={'pk': self.object.id})
     
     def form_valid(self, form):
-        print('****************  form is valid **************** ')
-        print(form)
         self.object = form.save(commit=False)
         self.object.added_by = self.request.user
         self.object.save()
@@ -42,7 +41,6 @@ class EventCreateView(CreateView):
         return context
     
     def form_invalid(self, form):
-        print('****************  form is valid **************** ')
         return self.render_to_response(self.get_context_data(form=form))
 
     # def get_form(self, form_class=None):
@@ -55,7 +53,6 @@ class EventDetailView(DetailView):
     model = Event
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        print("************* HERE ***************")
         # context['now'] = timezone.now()
         return context
 
@@ -80,10 +77,8 @@ class EventPageView(TemplateView):
 
     def get_context_data(self, **kwargs):
         context = super().get_context_data(**kwargs)
-        print("**************************")
         event_pk = kwargs.get('pk')
-        print(event_pk)
-        event = Event.objects.get(id=event_pk)
+        event = get_object_or_404(Event, id=event_pk)
         brochures = Brochure.objects.filter(event=event)
         context['event'] = event
         context['brochures'] = brochures
@@ -91,7 +86,6 @@ class EventPageView(TemplateView):
         context['testimonials'] = testimonials
         event_images = GalleryImage.objects.filter(event=event)
         context['event_images'] = event_images
-        print("**************************")
         return context
 
 def display_jobfair(request,pk):
@@ -116,6 +110,7 @@ class Confirmation(TemplateView):
 class External(TemplateView):
     template_name = 'events/external.html'
         
+@user_passes_test(is_manager)
 def data_stats(request):
 
     context = {}
@@ -212,6 +207,8 @@ def jobfair_data(request):
     context = {}
     active_event = Event.objects.filter(status=True).first()
     jobfair = JobFair.objects.filter(event = active_event).first()
+    if not jobfair:
+        raise Http404()
     context['companies'] = jobfair.companies
     
     

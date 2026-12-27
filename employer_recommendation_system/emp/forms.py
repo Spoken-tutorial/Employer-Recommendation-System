@@ -10,7 +10,7 @@ ACTIVATION_STATUS = ((None, "--------"),(1, "Active"),(3, "Deactive"))
 
     
 class StudentGradeFilterForm(forms.Form):
-    foss = forms.ModelMultipleChoiceField(queryset=FossCategory.objects.using('spk').filter(id__in=[x.foss.id for x in FossMdlCourses.objects.all()]).order_by('foss'))
+    foss = forms.ModelMultipleChoiceField(queryset=FossCategory.objects.none()) # set in __init__, not once at the start of the program
     state = forms.ModelMultipleChoiceField(queryset=SpokenState.objects.using('spk').all(), required=False)
     city = forms.ModelMultipleChoiceField(queryset=SpokenCity.objects.using('spk').all().order_by('name'), required=False)
     grade = forms.IntegerField(min_value=0, max_value=100)
@@ -21,6 +21,8 @@ class StudentGradeFilterForm(forms.Form):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        foss_ids = list(FossMdlCourses.objects.values_list('foss_id', flat=True).distinct())
+        self.fields['foss'].queryset = FossCategory.objects.using('spk').filter(id__in=foss_ids).order_by('foss')
 
 class JobApplicationForm(forms.Form):
     job_id = forms.IntegerField()
@@ -78,8 +80,6 @@ class JobSearchForm(forms.Form):
         #get job title & fosses
         self.fields['keyword'].choices = [x for x in Job.objects.values_list('id','title')] + [x for x in FossCategory.objects.values_list('id','foss')]
         self.fields['company'].choices = [x for x in Company.objects.values_list('id','name')]
-        print('success')
-
         
         #foss
 

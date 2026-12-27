@@ -202,13 +202,13 @@
         <select name="skills" class='skills' id="skills" multiple searchable>
           <option value="">Select Skills</option>
           {% for group in skill_groups %}
-            {% ifnotequal group.num_skills 0 %}
+            {% if group.num_skills != 0 %}
               <optgroup label="{{ group.name }}">
                 {% for skill in group.skill_set.all %}
                   <option value={{skill.id}} {% if skill.id in student_skills %} selected {% endif %}>{{skill.name}}</option>
                 {% endfor %}
               </optgroup>
-            {% endifnotequal %}
+            {% endif %}
           {% endfor %}
         </select> 
       </div>
