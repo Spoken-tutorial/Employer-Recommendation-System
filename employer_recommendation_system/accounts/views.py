@@ -18,13 +18,17 @@ from django.conf import settings
 UserModel = get_user_model()
 from emp.models import Student as RecStudent
 from spoken.models import SpokenStudent as SpkStudent
-import random
+import logging
+import secrets
 import string
 from spoken.backends import *
+from spoken.hashers import make_spoken_password
 from django.core.mail import EmailMultiAlternatives
 from django.http import HttpResponseRedirect
 from django.conf import settings
-from datetime import datetime
+from django.utils import timezone
+
+logger = logging.getLogger(__name__)
 SITE_URL = getattr(settings, "SITE_URL", "https://jrs.spoken-tutorial.org/")
 PASSWORD_MAIL_SENDER = getattr(settings, "NO_REPLY_SPOKEN_MAIL", "no-reply@spoken-tutorial.org")
 
@@ -38,32 +42,23 @@ class LoginViewCustom(LoginView):
 		settings.ROLES['EMPLOYER'][1]:'/employer',
 		"STUDENT_ILW" : '/student',
 		}
-		url = role_url[self.request.user.groups.all()[0].name]
-		r = self.request.POST.get('next')
+		group = self.request.user.groups.first()
+		url = role_url.get(group.name if group else None, '/') # no group: start page
 		r2 = self.request.get_full_path()
-		r1 = self.redirect_field_name
 		if 'change-password' in r2:
 			return reverse('change_password')
+		wanted = self.get_redirect_url() # 'next', only addresses of this site
+		if wanted.startswith('/media/students/'): # link to a CV, for example from the Excel export
+			return wanted
 		return url
 
 class RegisterView(generic.CreateView):
+	# Shows the page only: its form is sent to register_student. (The page once accepted
+	# registrations itself and let everybody choose his group, also MANAGER.)
+	http_method_names = ['get', 'head', 'options']
 	form_class = RegisterForm
 	template_name = 'accounts/register.html'
-	
-	def get_success_url(self):
-		messages.add_message(self.request, messages.INFO, 'Successfully Registered !')
-		return reverse('login')
 
-	def form_valid(self, form):
-		response = super().form_valid(form)
-		user = UserModel.objects.get(Q(username__iexact=form.data['username']) | Q(email__iexact=form.data['email']))
-		group_type = form.data['group']
-		if group_type=='students':
-			pass
-		g = Group.objects.get(name=group_type)
-		user.groups.add(g)
-		user.save()
-		return response
 def update_msg(request):
 	django_messages = []
 	for message in messages.get_messages(request):
@@ -86,11 +81,13 @@ def validate_student(request):
 	
 def register_student(request):
 	if request.method == 'POST':
-		email = request.POST['email']
-		password = request.POST['password']
-		first_name = request.POST['first_name']
-		last_name = request.POST['last_name']
+		email = request.POST.get('email','')
+		password = request.POST.get('password','')
+		first_name = request.POST.get('first_name','')
+		last_name = request.POST.get('last_name','')
 		try:
+			if not password:
+				raise ValueError('no password')
 			user = User.objects.create_user(username=email,email=email,password=password,first_name=first_name,last_name=last_name)
 			student_group = Group.objects.get(id=settings.ROLES['STUDENT'][0])
 			user.groups.add(student_group)
@@ -98,12 +95,12 @@ def register_student(request):
 			student_obj=RecStudent.objects.create(user=user)
 			messages.add_message(request, messages.INFO, f'User with email {email} registered successfully!')
 		except Exception as e:
-			print(e)
+			logger.warning('register_student: %s', type(e).__name__)
 	return redirect(reverse('login'))
 
 def create_profile(user, phone):
-    confirmation_code = ''.join(random.choice(string.ascii_uppercase + string.digits + string.ascii_lowercase) for x in range(7))
-    profile = Profile(user=user, confirmation_code=confirmation_code, phone=phone,created=datetime.now())
+    confirmation_code = ''.join(secrets.choice(string.ascii_uppercase + string.digits + string.ascii_lowercase) for x in range(7))
+    profile = Profile(user=user, confirmation_code=confirmation_code, phone=phone,created=timezone.now())
     profile.save()
     return profile
 
@@ -116,7 +113,7 @@ def reset_password(request):
 		context['form'] = form
 		if form.is_valid():
 			email=request.POST['email']
-			password = ''.join( random.choice(string.ascii_uppercase + string.digits) for _ in range(8))
+			password = ''.join( secrets.choice(string.ascii_uppercase + string.digits) for _ in range(8))
 			
 			# check if the user exists in SpokenUser
 			spoken_user = SpokenUser.objects.filter(Q(email=email) | Q(username=email)).first()
@@ -125,20 +122,15 @@ def reset_password(request):
 			if mdl_user:
 				mdl_pwd = encript_mdl_password(password)
 				mdl_user.password = mdl_pwd
-				mdl_user.save()
+				mdl_user.save(update_fields=['password'])
 				if not spoken_user:
-					spoken_user = SpokenUser.objects.create(email=email,username=email,password=password,
-                    is_active=True,is_superuser=0,is_staff=0,date_joined=datetime.now(),first_name=mdl_user.firstname,last_name=mdl_user.lastname)
+					spoken_user = SpokenUser.objects.create(email=email,username=email,password=make_spoken_password(password),
+                    is_active=True,is_superuser=0,is_staff=0,date_joined=timezone.now(),first_name=mdl_user.firstname,last_name=mdl_user.lastname)
 					group = SpokenGroup.objects.get(name='Student')
-					try:
-						SpokenUserGroup.objects.create(user=spoken_user,group=group)
-					except:
-						print("User has Student role")
-			else:
-				print("Student is not mdluser")
+					SpokenUserGroup.objects.create(user=spoken_user,group=group)
 
-			spoken_user.password = make_password(password)
-			spoken_user.save()
+			spoken_user.password = make_spoken_password(password)
+			spoken_user.save(update_fields=['password'])
 			
 			
 			if not spoken_user.profile_set.first():
@@ -172,7 +164,6 @@ Spoken Tutorials
 IIT Bombay.
 '''.format(spoken_user.username, spoken_user.email, password,changePassUrl)
 
-			print(f"username ***************** {spoken_user.email}\npassword ******************** {password}\nchangePassUrl ************** {changePassUrl}")
 			email = EmailMultiAlternatives(
                 subject, message, PASSWORD_MAIL_SENDER,
                 to = to, bcc = [], cc = [],
@@ -183,10 +174,8 @@ IIT Bombay.
 				messages.success(request, "New password has been sent to your email "+spoken_user.email)
 				return HttpResponseRedirect(SITE_URL+'accounts/change-password/')
 
-			except Exception as e:
-				print(e)
-		else:
-			print(form.errors)
+			except Exception:
+				logger.exception('reset_password: mail')
 	return render(request, 'accounts/password_reset.html',context)
 
 def changeMdlUserPass(email, password_string):
@@ -194,10 +183,13 @@ def changeMdlUserPass(email, password_string):
     try:
         user = MdlUser.objects.filter(email=email).first()
         password_encript = encript_mdl_password(password_string)
+        if not user:
+            return False
         user.password = password_encript
-        user.save()
+        user.save(update_fields=['password'])
         return True
     except Exception:
+        logger.exception('changeMdlUserPass')
         return False
 
 # @login_required
@@ -213,9 +205,9 @@ def change_password(request):
 		if form.is_valid():
 			profile = Profile.objects.get(user_id = form.cleaned_data['userid'], confirmation_code = form.cleaned_data['code'])
 			user = profile.user
-			user.password = make_password(form.cleaned_data['new_password'])
+			user.password = make_spoken_password(form.cleaned_data['new_password'])
 			# user.set_password(form.cleaned_data['new_password'])
-			user.save()
+			user.save(update_fields=['password'])
 			changeMdlUserPass(user.email, form.cleaned_data['new_password'])
 			messages.success(request, "Your account password has been updated successfully!")
 			# return HttpResponseRedirect("/login/")
@@ -225,13 +217,12 @@ def change_password(request):
 	# get code from profile
 	# s = request.user.student
 	# spk_user_id = s.spk_usr_id
-	try:
-		spk_user = SpokenUser.objects.filter(email=request.user.email)[0]
-		spk_user_id = spk_user.id
-	except:
-		print("Not a spoken user") #fossee user
+	spk_user = SpokenUser.objects.filter(email=request.user.email).first()
+	if not spk_user: #fossee user, or registered only here
+		messages.error(request, "Your account is not a Spoken Tutorial account. Its password cannot be changed here.")
+		return render(request, 'accounts/change_password.html', context)
 	context['userid'] = spk_user.id
-	profile = Profile.objects.filter(user_id=spk_user_id).first()
+	profile = Profile.objects.filter(user_id=spk_user.id).first()
 	if profile:
 		context['code'] = profile.confirmation_code
 
