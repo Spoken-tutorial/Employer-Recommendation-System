@@ -21,4 +21,8 @@ class MdlRouter:
         return True
 
     def allow_migrate(self, db, app_label, model_name=None, **hints):
-        return True
+        # The tables of these databases belong to other programs: no migration may touch
+        # them, and nothing of this app is created in the own database either.
+        if db != 'default' or app_label == 'moodle':
+            return False
+        return None

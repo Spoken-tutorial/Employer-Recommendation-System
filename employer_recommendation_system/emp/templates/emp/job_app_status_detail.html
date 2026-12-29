@@ -89,7 +89,7 @@
         <tbody>
           {% for item in students_awaiting %}
           <tr>
-            <td><input class="form-check-input select-student me-5" type="checkbox" value="" id="student_{{student.spk_usr_id}}"> 
+            <td><input class="form-check-input select-student me-5" type="checkbox" value="" id="student_{{item.spk_usr_id}}"> 
           <a href="{% url 'student_profile_details' item.student_id item.job_id %}" target="_blank">{{item.name }}</a></td>
          
           <td>{{item.application_date}}</td>
@@ -136,7 +136,7 @@
     <tr>
       <td><input class="form-check-input select-student me-5" type="checkbox" value="" id="student_{{item.spk_usr_id}}"> 
       <td>{{forloop.counter}}</td>
-      <td><a href="{% url 'student_profile_details' item.student_id 0 %}">{{name | title}}</a></td>
+      <td><a href="{% url 'student_profile_details' item.student_id 0 %}">{{item.name | title}}</a></td>
 
       
       <td>{{item.spk_usr_id}}</td>
@@ -170,7 +170,7 @@
         <tr>
           <td><input class="form-check-input select-student me-5" type="checkbox" value="" id="student_{{item.spk_usr_id}}"> 
           <td>{{forloop.counter}}</td>
-          <td><a href="{% url 'student_profile_details' item.student_id 0 %}">{{name | title}}</a></td>
+          <td><a href="{% url 'student_profile_details' item.student_id 0 %}">{{item.name | title}}</a></td>
     
           
           <td>{{item.spk_usr_id}}</td>
@@ -210,7 +210,7 @@
   <tr>
     <td><input class="form-check-input select-student me-5" type="checkbox" value="" id="student_{{item.spk_usr_id}}"> 
     <td>{{forloop.counter}}</td>
-    <td><a href="{% url 'student_profile_details' item.student_id 0 %}">{{name | title}}</a></td>
+    <td><a href="{% url 'student_profile_details' item.student_id 0 %}">{{item.name | title}}</a></td>
 
     
     <td>{{item.spk_usr_id}}</td>
@@ -248,7 +248,7 @@
   <tr>
     <td><input class="form-check-input select-student me-5" type="checkbox" value="" id="student_{{item.spk_usr_id}}"> 
     <td>{{forloop.counter}}</td>
-    <td><a href="{% url 'student_profile_details' item.student_id 0 %}">{{name | title}}</a></td>
+    <td><a href="{% url 'student_profile_details' item.student_id 0 %}">{{item.name | title}}</a></td>
 
     
     <td>{{item.spk_usr_id}}</td>
@@ -310,10 +310,6 @@
 {% endblock %}
 {% block jquery %}
 <script src="https://code.jquery.com/jquery-3.4.1.min.js" integrity="sha256-CSXorXvZcTkaix6Yvo6HppcZGetbYMGWSFlBw8HfCJo=" crossorigin="anonymous"></script>
-{% endblock %}
-{% block script %}
-<script type="text/javascript" src="{% static 'accounts/js/main.js' %}"></script>
-
 {% endblock %}
 
 {% block js %}
@@ -472,7 +468,7 @@ $("#form_mass_mail").on("submit", function(event){
 <script>
   // Replace the <textarea id="editor1"> with a CKEditor
   // instance, using default configuration.
-  CKEDITOR.replace( 'task_message' );
+  CKEDITOR.replace( 'task_message', {versionCheck: false, removePlugins: 'exportpdf'} );
 </script>
 {% endblock %}
 

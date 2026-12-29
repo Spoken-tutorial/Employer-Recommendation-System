@@ -173,6 +173,11 @@ def display_institute(d, value):
 
 
 @register.filter()
+def display_names(d, value):
+    """Names for the numbers in value ("5" or "12,13"), d: number -> name."""
+    return ', '.join(d[x] for x in map(int, filter(str.isdecimal, (value or '').split(','))) if x in d)
+
+@register.filter()
 def display_institute_name(value):
     if value:
     # if value is not None:

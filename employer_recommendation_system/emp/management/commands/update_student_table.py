@@ -2,7 +2,9 @@ from django.contrib.auth.models import User
 from emp.models import Student
 from spoken.models import SpokenStudent
 from spoken.models import SpokenUser 
+from django.conf import settings
 from django.core.management.base import BaseCommand
+import os
 
 class Command(BaseCommand):
     
@@ -15,7 +17,7 @@ class Command(BaseCommand):
         student_exist = 0
         student_created = 0
         users_student = User.objects.filter(groups__in=[2])
-        f = open("static/update_student_table.txt", "a")
+        f = open(os.path.join(settings.DATA_DIR, "update_student_table.txt"), "a") # contains addresses
         for user in users_student:
             try:
                 student = Student.objects.get(user_id=user)

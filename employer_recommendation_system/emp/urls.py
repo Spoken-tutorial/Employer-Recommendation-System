@@ -35,6 +35,7 @@ urlpatterns = [
     path('check_mail_status/<int:id>/', views.check_mail_status, name='check_mail_status'),
     path('logout', views.handlelogout, name='logout'),
     path('<pk>/document', views.document_view, name='document_view'), #resume & cover_letter as 'type' query
+    path('media/students/<int:uid>/<str:name>', views.student_file, name='student_file'), #the same files, also for managers
     ################### Degree urls : currently only accessible to MANAGER Role : Set conditions via admin
     path('add_degree/', DegreeCreateView.as_view(), name='add_degree'),
     path('<slug:slug>/update-degree/', DegreeUpdateView.as_view(), name='update-degree'),

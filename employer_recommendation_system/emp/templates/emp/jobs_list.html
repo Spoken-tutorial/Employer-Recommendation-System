@@ -303,8 +303,8 @@ div#cke tbody,div#cke td,div#cke tfoot,div#cke th,div#cke thead,div#cke tr{
                     
                     
                     <li class="list-group-item">Spoken Tutorial Test Grade should be <b>greater than {{job.grade}}</b> in one of the following FOSSes :<br>{{ fosses|display_foss:job.foss  }}<hr>
-                      {% if job.state %}<span><b>State : </b>{{ states|get_item:job.state }}</span><br>{% endif %}
-                      {% if job.city %}<span><b>City : </b>{{ cities|get_item:job.city }}</span><br>{% endif %}
+                      {% if job.state %}<span><b>State : </b>{{ states|display_names:job.state }}</span><br>{% endif %}
+                      {% if job.city %}<span><b>City : </b>{{ cities|display_names:job.city }}</span><br>{% endif %}
                       {% if job.institute_type %}<span><b>Institution Type : </b>{{ types|display_institute:job.institute_type  }}</span><br>{% endif %}
                       {% if job.degree.all %}<span><b>Degree : </b>
                         {% for item in job.degree.all %}

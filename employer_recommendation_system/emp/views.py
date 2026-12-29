@@ -1,4 +1,4 @@
-from django.shortcuts import render,redirect
+from django.shortcuts import render,redirect,get_object_or_404
 from django.contrib.auth import logout
 
 from events.models import *
@@ -19,12 +19,12 @@ from .forms import ACTIVATION_STATUS, JobSearchForm, JobApplicationForm
 from django.db.models import Q,F,OuterRef, Subquery,Count, Prefetch
 
 from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_POST
 from django.contrib import messages
 from django.http import HttpResponseRedirect
 from django.conf import settings
 from django.forms import HiddenInput
 from django import forms
-import pandas as pd
 import json
 from django.core.files.storage import FileSystemStorage
 from os import listdir
@@ -35,15 +35,14 @@ from django.contrib.auth.decorators import login_required
 from django.contrib.auth.decorators import user_passes_test
 from django.utils.decorators import method_decorator
 
-from django.utils.functional import wraps
 from django.core.exceptions import PermissionDenied,MultipleObjectsReturned
 from django.http import FileResponse, Http404
 from .send_mail_students import send_mail_shortlist
 import itertools
+import logging
 from .models import STATUS
 import datetime
 from django.core.mail import send_mail
-from smtplib import SMTPException
 from .utility import *
 from .helper import *
 from collections import defaultdict
@@ -51,15 +50,37 @@ import csv
 import os
 import time
 import openpyxl
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
+logger = logging.getLogger(__name__)
 
 @check_user
 def document_view(request,pk):
+    file_type = request.GET.get('type')
+    if file_type not in ('resume','cover_letter'):
+        raise Http404()
+    file = os.path.join(settings.MEDIA_ROOT,'students',str(request.user.id),file_type+str(request.user.id)+'.pdf')
     try:
-        file_type = request.GET["type"]
-        file = os.path.join('media','students',str(request.user.id),file_type+str(request.user.id)+'.pdf')
         return FileResponse(open(file, 'rb'), content_type='application/pdf')
     except FileNotFoundError:
         raise Http404()
+
+@login_required
+def student_file(request,uid,name):
+    # CV or cover letter of any student: for the managers and for the student himself.
+    # The web server sends /media/students/ to this function and never hands these files out
+    # itself. The address is the one of the profile page and of the links in the Excel export.
+    if not (request.user.id==uid or request.user.is_superuser or is_manager(request.user)):
+        raise PermissionDenied()
+    if not re.fullmatch(r'(resume|cover_letter)%d(_[A-Za-z0-9]+)?\.pdf' % uid, name):
+        raise Http404()
+    file = os.path.join(settings.MEDIA_ROOT,'students',str(uid),name)
+    try:
+        response = FileResponse(open(file, 'rb'), content_type='application/pdf')
+    except FileNotFoundError:
+        raise Http404()
+    response['Cache-Control'] = 'private, no-store'
+    return response
 
 
 def get_job_app_status(job):#show job application status to HR
@@ -160,8 +181,8 @@ def student_homepage(request):
     rec_jobs = get_recommended_jobs(rec_student)
     context['rec_jobs'] = rec_jobs if len(applied_jobs)<3 else rec_jobs[:3]
     active_event = Event.objects.filter(status=1,type='JOBFAIR').order_by('-start_date').first()
-    if active_event:
-        jobfair = JobFair.objects.get(event=active_event)
+    jobfair = JobFair.objects.filter(event=active_event).first() if active_event else None
+    if jobfair: # an event without the record of its job fair must not break the page of all students
         context['active_event'] = active_event
         context['jobfair'] = jobfair
         # context['is_registered_for_jobfair'] = JobFair.objects.filter(event=active_event,students=rec_student).exists()
@@ -367,37 +388,23 @@ class JobListView(FormMixin,ListView):
     paginate_by = 8
     form_class = JobSearchForm
 
-    def is_convertible_to_int(self,val):
-        try:
-            int(val)
-            return True
-        except:
-            return False
-
     def get_context_data(self, **kwargs):
-        start = time.time()
         context = super().get_context_data(**kwargs)
         current_page_jobs = context['object_list']
 
-        f = [ x.foss for x in current_page_jobs]
-        s = ','.join(f)
-        s = list(s.split(','))
-        s = [ x for x in s if self.is_convertible_to_int(x)]
-        
+        s = get_ids(x.foss for x in current_page_jobs)
         fosses = FossCategory.objects.filter(id__in=s).values('id', 'foss')
         fosses_data = {f['id']: f['foss'] for f in fosses}
         context['fosses'] = fosses_data
 
-        i = [ x.institute_type for x in current_page_jobs]
-        s = ','.join(i)
-        s = list(s.split(','))
-        s = [ x for x in s if self.is_convertible_to_int(x)]
+        s = get_ids(x.institute_type for x in current_page_jobs)
         types = InstituteType.objects.filter(id__in=s).values('id', 'name')
         types_data = {f['id']: f['name'] for f in types}
         context['types'] = types_data
 
-        cities = [ x.city_job for x in current_page_jobs]+ [x.city for x in current_page_jobs]
-        states = [ x.state_job for x in current_page_jobs] + [x.state for x in current_page_jobs]
+        # city and state may hold several numbers ("12,13") or nothing
+        cities = get_ids([ x.city_job for x in current_page_jobs]+ [x.city for x in current_page_jobs])
+        states = get_ids([ x.state_job for x in current_page_jobs] + [x.state for x in current_page_jobs])
         cities_map = SpokenCity.objects.filter(id__in=cities).values('id', 'name')
         states_map = SpokenState.objects.filter(id__in=states).values('id', 'name')
         c = {c['id']: c['name'] for c in cities_map}
@@ -411,32 +418,34 @@ class JobListView(FormMixin,ListView):
         if self.request.user.groups.filter(name='MANAGER'):
             context['grade_filter_url'] = settings.GRADE_FILTER
         else:
+            student = getattr(self.request.user, 'student', None) # None: visitors, users without student record
             try:
-                if has_student_role(self.request.user.student):
-                    job_short_list = get_applied_joblist(self.request.user.student)
+                if student and has_student_role(student):
+                    job_short_list = get_applied_joblist(student)
                     all_jobs = Job.objects.all()
                     applied_jobs = [x.job for x in job_short_list]
                     in_process_jobs = [x.job for x in job_short_list if x.status==JOB_APP_STATUS['RECEIVED_APP']]
                     rejected_jobs = [x.job for x in job_short_list if x.status==JOB_APP_STATUS['REJECTED']]
-                    reccomended_jobs = get_recommended_jobs(self.request.user.student)
+                    reccomended_jobs = get_recommended_jobs(student)
                     context['applied_jobs'] = applied_jobs
                     context['in_process_jobs'] = in_process_jobs
                     context['rejected_jobs'] = rejected_jobs
                     context['reccomended_jobs'] = reccomended_jobs
                     eligible_jobs = reccomended_jobs+applied_jobs
                     context['non_eligible_jobs'] = list(set(all_jobs).difference(set(eligible_jobs)))
-            except:
-                print("No student role assigend to user")
-        print(f"\033[93m job_list context time: {time.time() - start} \033[0m")
+            except Exception:
+                # the list is also useful without the marks for eligible jobs
+                logger.exception('job list: recommended jobs')
         return context
     def get_queryset(self):
-        start = time.time()
         queryset = super().get_queryset().select_related('company', 'job_type', 'domain').prefetch_related('degree', 'discipline')
         place = self.request.GET.get('place', '')
         keyword = self.request.GET.get('keyword', '')
         company = self.request.GET.get('company', '')
         job_id = self.request.GET.get('id', '')
         if job_id:
+            if not job_id.isdecimal():
+                raise Http404()
             queryset = Job.objects.filter(id=job_id)
             if is_manager(self.request.user):
                 return queryset
@@ -454,9 +463,11 @@ class JobListView(FormMixin,ListView):
                 else:
                     q_kw = Job.objects.filter(title__icontains=keyword)
             if place:
-                place = SpokenState.objects.filter(name=place) or SpokenCity.objects.filter(name=place)
-                place_id = place[0].id
-                q_place = Job.objects.filter(Q(state_job=place_id) | Q(city_job=place_id))
+                place = SpokenState.objects.filter(name=place).first() or SpokenCity.objects.filter(name=place).first()
+                if place:
+                    q_place = Job.objects.filter(Q(state_job=place.id) | Q(city_job=place.id))
+                else:
+                    q_place = Job.objects.none()
             if company:
                 q_com = Job.objects.filter(company__name=company)
             queryset = (q_kw & q_place & q_com)
@@ -471,7 +482,6 @@ class JobListingView(UserPassesTestMixin,ListView):
     paginate_by = 25
 
     def get_queryset(self):
-        start = time.time()
         queryset = super().get_queryset().select_related('company', 'job_type')
         return queryset
 
@@ -487,8 +497,7 @@ class JobListingView(UserPassesTestMixin,ListView):
 
         context['cities'] = c
         context['states'] = s
-        fosses = ','.join(list(current_page_jobs.values_list('foss', flat=True)))
-        fosses = set(int(x) for x in fosses.split(','))
+        fosses = get_ids(current_page_jobs.values_list('foss', flat=True))
         fosses = FossCategory.objects.filter(id__in=fosses).values('id', 'foss')
         fosses_data = {f['id']: f['foss'] for f in fosses}
         context['fosses'] = fosses_data
@@ -496,7 +505,6 @@ class JobListingView(UserPassesTestMixin,ListView):
     
     
     def test_func(self):
-        start = time.time()
         return is_manager(self.request.user)
 
 class JobUpdate(PermissionRequiredMixin,SuccessMessageMixin,UpdateView):
@@ -523,8 +531,6 @@ class JobUpdate(PermissionRequiredMixin,SuccessMessageMixin,UpdateView):
             'activation_status':job.activation_status,'from_date':job.from_date,'to_date':job.to_date})
         context['filter_form']=filter_form
         return context
-
-    filter_form = StudentGradeFilterForm()
 
     def form_invalid(self, form):
         return self.render_to_response(self.get_context_data(form=form))
@@ -626,12 +632,9 @@ def save_student_profile(request,student):
             if url or desc:
                 project = Project.objects.create(url = url,desc = desc)
                 student.projects.add(project)
-        try:
-            location = settings.MEDIA_ROOT+'/students/'+str(request.user.id)+'/'
-            os.makedirs(location)
-        except:
-            pass
-        fs = FileSystemStorage(location=location) if location else FileSystemStorage()#defaults to   MEDIA_ROOT
+        location = os.path.join(settings.MEDIA_ROOT,'students',str(request.user.id))
+        os.makedirs(location, exist_ok=True)
+        fs = FileSystemStorage(location=location)
         l=listdir(location)
         try:
             if request.FILES['cover_letter']:
@@ -643,8 +646,8 @@ def save_student_profile(request,student):
                 filename_cover_letter = 'cover_letter'+str(request.user.id)+'.pdf'
                 filename_c = fs.save(filename_cover_letter, cover_letter)
                 student.cover_letter=fs.url(os.path.join('students',str(request.user.id),filename_c))
-        except MultiValueDictKeyError as e:
-            print(e)
+        except MultiValueDictKeyError:
+            pass # no new file
         try:
             if request.FILES['resume']:
                 re_r = re.compile("resume.*")
@@ -655,8 +658,8 @@ def save_student_profile(request,student):
                 filename_resume = 'resume'+str(request.user.id)+'.pdf'
                 filename_r = fs.save(filename_resume, resume)
                 student.resume=fs.url(os.path.join('students',str(request.user.id),filename_r))
-        except MultiValueDictKeyError as e:
-            print(e)
+        except MultiValueDictKeyError:
+            pass # no new file
 
         l = listdir(location)
         re_c = re.compile("cover_letter_.*")
@@ -684,12 +687,12 @@ def student_profile_confirm(request,pk,job):
     context['job']=job_obj
     student = Student.objects.get(user=request.user)
     context['student']=student
+    jobApplicationForm = JobApplicationForm()
     if request.method=='POST':
         student_form,education_form = save_student_profile(request,student)
     else:
         student_form = StudentForm(instance = student)
         education_form = EducationForm()
-        jobApplicationForm = JobApplicationForm()
     context['form']=student_form
     context['education_form']=education_form
     context['jobApplicationForm']=jobApplicationForm
@@ -729,7 +732,6 @@ def student_profile(request,pk):
     context['institutes'] = AcademicCenter.objects.values('id','institution_name').order_by('institution_name')
     # context['scores'] = fetch_ta_scores(student)
     context['scores'] = fetch_moodle_score(student)
-    print("========",context['scores'])
     if has_ilw_role(student):
         context['ilw_scores']=fetch_ilw_scores(student)
     context['projects'] = student.projects.all()
@@ -747,7 +749,7 @@ def student_profile(request,pk):
     return render(request,'emp/student_form.html',context)
 
 
-# @user_passes_test(is_manager)
+@user_passes_test(is_manager)
 def shortlist_student(request):
     data = {}
     try:
@@ -758,7 +760,8 @@ def shortlist_student(request):
         job = Job.objects.get(id=job_id)
         JobShortlist.objects.filter(job=job,spk_user__in=student_ids).update(status=status)
         data['updated']=True
-    except:
+    except Exception:
+        logger.exception('shortlist_student')
         data['updated']=False
     return JsonResponse(data) 
 
@@ -771,18 +774,10 @@ class JobAppStatusListView(UserPassesTestMixin,ListView):
     model = Job
     
     def get_queryset(self):
-        start = time.time()
         queryset = super().get_queryset().select_related('company', 'job_type', 'domain').prefetch_related('degree', 'discipline').annotate(application_count=Count('jobshortlist'))
         # queryset = super().get_queryset()
         return queryset
-    def get_context_data(self, **kwargs):
-        start = time.time()
-        context = super().get_context_data(**kwargs)
-        print(f"\033[92m 1 JobAppStatusListView get_context_data: {time.time() - start} \033[0m")
-        return context
     def test_func(self):
-        start = time.time()
-        print(f"\033[92m 1 JobAppStatusListView test_func: {time.time() - start} \033[0m")
         return is_manager(self.request.user)
 
 
@@ -816,7 +811,6 @@ def job_app_details(request,id):
             students_shortlisted_comp.append(d)
         elif item.status == 4:
             students_rejected_comp.append(d)
-    print(f"\033[92m students_awaiting : {students_awaiting} \033[0m")
     context['students_awaiting'] = students_awaiting
 
 
@@ -833,69 +827,6 @@ def job_app_details(request,id):
     context['mass_mail']=settings.MASS_MAIL
 
     return render(request,'emp/job_app_status_detail.html',context)
-
-@user_passes_test(is_manager)
-def job_app_details1(request,id):
-    context = {}
-    job = Job.objects.get(id=id)
-    # students_awaiting = [x.student for x in JobShortlist.objects.filter(job_id=id) if x.status==0]
-    students_awaiting = [(x.student,x.date_created) for x in JobShortlist.objects.filter(job_id=id).select_related('student') if x.status==0]
-    students_awaiting1 = [x.student.spk_student_id for x in JobShortlist.objects.filter(job_id=id) if x.status==0]
-    ta = TestAttendance.objects.filter(student_id__in=students_awaiting1)
-    ta = ta.values('student_id','mdluser_id','mdlcourse_id','mdlquiz_id')
-    ta_df=pd.DataFrame(ta)
-    try:
-        mdl_quiz_grades = MdlQuizGrades.objects.using('moodle').filter(userid__in=ta_df['mdluser_id'])
-        mdl_quiz_grades=mdl_quiz_grades.values('quiz','userid','grade')
-        mdl_quiz_grades_df=pd.DataFrame(mdl_quiz_grades)
-        fossmdlcourses=FossMdlCourses.objects.filter(mdlquiz_id__in=mdl_quiz_grades_df['quiz']).values('mdlcourse_id','foss_id','mdlquiz_id')
-        fossmdlcourses_df=pd.DataFrame(fossmdlcourses)
-        fosscategory=FossCategory.objects.filter(id__in=fossmdlcourses_df['foss_id']).values('id','foss')
-        fosscategory_df=pd.DataFrame(fosscategory)
-        df1 = pd.merge(fossmdlcourses_df,fosscategory_df,left_on='foss_id',right_on='id')
-        df1=df1.drop(['id','foss_id'], axis = 1)
-        pd.merge(fossmdlcourses_df,fosscategory_df,left_on='foss_id',right_on='id')
-        df1 = pd.merge(fossmdlcourses_df,fosscategory_df,left_on='foss_id',right_on='id')
-        df1=df1.drop(['id','foss_id'], axis = 1)
-        d = pd.merge(ta_df,mdl_quiz_grades_df,left_on=['mdlquiz_id','mdluser_id'],right_on=['quiz','userid'])
-        df = pd.merge(d,df1,on='mdlcourse_id')
-        sq = Student.objects.filter(spk_student_id__in=df['student_id'])
-        sq = sq.values('spk_usr_id','address','spk_institute','gender','state','city','spk_student_id')
-        sq_df=pd.DataFrame(sq)
-        df=pd.merge(df,sq_df,left_on='student_id',right_on='spk_student_id')
-        df1=df.drop_duplicates().pivot(index='student_id',columns='foss',values='grade')
-        context['columns']=df1.columns
-        df1.reset_index(inplace=True)
-        dnew=pd.merge(df1,sq_df,left_on='student_id',right_on='spk_student_id').drop(columns= ['spk_student_id'])
-        cols = list(dnew.columns.values)
-        cols.remove('spk_usr_id')
-        cols[0]='spk_usr_id'
-        dnew=dnew[cols]
-        dnew.set_index('spk_usr_id', inplace=True)
-        json_records = dnew.reset_index().to_json(orient ='records')
-        data = []
-        data = json.loads(json_records)
-        context = {'d': data}
-    except:
-        pass
-    
-    # context['df']=df1.to_html()
-    students_shortlisted = [x.student for x in JobShortlist.objects.filter(job_id=id) if x.status==1]
-    students_rejected = [x.student for x in JobShortlist.objects.filter(job_id=id) if x.status==2]
-    students_shortlisted_comp = [x.student for x in JobShortlist.objects.filter(job_id=id) if x.status==3] #shortlisted by company
-    students_rejected_comp = [x.student for x in JobShortlist.objects.filter(job_id=id) if x.status==4] #rejected by company
-    context['job'] = job
-    context['students_awaiting'] = students_awaiting
-    context['students_shortlisted'] = students_shortlisted
-    context['students_rejected'] = students_rejected
-    context['students_shortlisted_comp'] = students_shortlisted_comp
-    context['students_rejected_comp'] = students_rejected_comp
-    context['mass_mail']=settings.MASS_MAIL
-
-    #stats
-    
-    return render(request,'emp/job_app_status_detail.html',context)
-
 
 class JobShortlistDetailView(DetailView):
     model = JobShortlist
@@ -917,49 +848,47 @@ def add_student_job_status(request):
     context={}
     form = JobApplicationForm(request.POST)
     if form.is_valid():
-        job_id = form.cleaned_data['job_id']
-        spk_user_id = form.cleaned_data['spk_user_id']
-        student_id = form.cleaned_data['student']
-        student = Student.objects.get(id=student_id)
-        job = Job.objects.get(id=job_id)
-        r=update_job_app_status(job,student,spk_user_id)
+        # everybody can only apply for himself
+        student = getattr(request.user,'student',None)
+        if not student or student.id != form.cleaned_data['student']:
+            raise PermissionDenied()
+        job = get_object_or_404(Job, id=form.cleaned_data['job_id'])
+        update_job_app_status(job,student,student.spk_usr_id)
         messages.success(request, 'Job Application Submitted Successfully!')
-        context['applied_jobs'] = [x.job for x in JobShortlist.objects.filter(student=student)]
-    else:
-        print(form.errors)
     return HttpResponseRedirect(reverse('student_jobs'))
 
 @csrf_exempt
+@require_POST
 def ajax_state_city(request):
-    if request.method == 'POST':
-        data = {}
-        state = request.POST.get('state')
-        cities = SpokenCity.objects.filter(state=state).order_by('name')
-        tmp = '<option value = None> --------- </option>'
-        if cities:
-            for i in cities:
-                tmp +='<option value='+str(i.id)+'>'+i.name+'</option>'
-        data['cities']=tmp
-        return JsonResponse(data)
-@csrf_exempt
-def ajax_institute_list(request):
-    if request.method == 'POST':
-        data = {}
-        city = request.POST.get('city')
-        institutes = AcademicCenter.objects.filter(city_id=city).order_by('institution_name')
-        tmp = '<option value = None> --------- </option>'
-        if institutes:
-            for i in institutes:
-                tmp +='<option value='+str(i.id)+'>'+i.institution_name+'</option>'
-        data['institutes']=tmp
-        return JsonResponse(data)
+    data = {}
+    state = request.POST.get('state') or ''
+    cities = SpokenCity.objects.filter(state=state).order_by('name') if state.isdecimal() else []
+    tmp = '<option value = None> --------- </option>'
+    for i in cities:
+        tmp +='<option value='+str(i.id)+'>'+i.name+'</option>'
+    data['cities']=tmp
+    return JsonResponse(data)
 
 @csrf_exempt
-def ajax_get_state_city(request):
-    # if request.method == 'POST':
+@require_POST
+def ajax_institute_list(request):
     data = {}
-    insti = request.POST.get('insti')
-    val = AcademicCenter.objects.filter(id=insti).values('state_id','city_id')
+    city = request.POST.get('city') or ''
+    institutes = AcademicCenter.objects.filter(city_id=city).order_by('institution_name') if city.isdecimal() else []
+    tmp = '<option value = None> --------- </option>'
+    for i in institutes:
+        tmp +='<option value='+str(i.id)+'>'+i.institution_name+'</option>'
+    data['institutes']=tmp
+    return JsonResponse(data)
+
+@csrf_exempt
+@require_POST
+def ajax_get_state_city(request):
+    data = {}
+    insti = request.POST.get('insti') or ''
+    val = AcademicCenter.objects.filter(id=insti).values('state_id','city_id') if insti.isdecimal() else []
+    if not val:
+        return JsonResponse(data, status=404)
     state_id = val[0]['state_id']
     city_id = val[0]['city_id']
     state = SpokenState.objects.filter(id=state_id)
@@ -989,11 +918,8 @@ def ajax_contact_form(request):
             send_mail(subject,mail_body,mail_from,[send_to],fail_silently=False)
             data['status']=1
             return JsonResponse(data)
-        except SMTPException as e:
-            print(e)
-        except Exception as e:
-            print(e)
-            data['status']=0
+        except Exception:
+            logger.exception('contact form')
     data['status']=0
     return JsonResponse(data)
 
@@ -1018,7 +944,6 @@ def getFieldsInfo(student):
 
 @access_profile
 def student_profile_details(request,id,job):
-    print(f"\033[95m student_profile_details ****** \033[0m")
     context = {}
     if job:
         context['job_id']=job
@@ -1230,11 +1155,12 @@ class JobTypeUpdateView(PermissionRequiredMixin,SuccessMessageMixin,UpdateView):
         return context
 
 @csrf_exempt
+@user_passes_test(is_manager)
 def ajax_send_mail(request):
     data = {}
     if request.method == 'POST':
         subject = request.POST.get('subject')
-        job = request.POST.get('job')
+        job = int(request.POST.get('job'))
         message = request.POST.get('message')
         email = request.POST.get('data')
         e = json.loads(email)
@@ -1244,7 +1170,7 @@ def ajax_send_mail(request):
         total , sent, errors, log_file_name = send_mail_shortlist(subject,message,emails,job)
         file_path = os.path.join(settings.LOG_LOCATION, log_file_name)
         email_status = ShortlistEmailStatus(date_created=date_created,email_sequence=SECOND_SHORTLIST_EMAIL,
-                                            total_mails=total,success_mails=sent,job_id=int(job),log_file=file_path,
+                                            total_mails=total,success_mails=sent,job_id=job,log_file=file_path,
                                             message=message,subject=subject)
         email_status.save()
         data['status']='success'
@@ -1456,8 +1382,8 @@ class TestimonialCreate(CreateView):
     def form_valid(self, form):
         try:
             self.object = form.save()
-        except Exception as e:
-            print(e)
+        except Exception:
+            logger.exception('new testimonial')
         messages.success(self.request, 'Testimonial is added successfully.')
         return super().form_valid(form)
 
@@ -1524,42 +1450,34 @@ class StudentListView(PermissionRequiredMixin,ListView):
     paginate_by = 500
     
     def get_queryset(self):
-        start = time.time()
         search = self.request.GET.get('name')
         event = self.request.GET.get('event')
-        queryset = super().get_queryset().select_related('user').order_by('user__first_name')
+        queryset = super().get_queryset().select_related('user').order_by('user__first_name','id') # id: fixed order for the pages
         if search:
             if event:
                 students_id = [x.student_id for x in JobFairAttendance.objects.filter(event_id=event)]
-                print(f"\033[92m 1 student-list - get_queryset : {time.time() - start} \033[0m")
                 return queryset.filter(id__in=students_id)
-            print(f"\033[92m 2 student-list - get_queryset : {time.time() - start} \033[0m")
             return queryset.filter(Q(user__first_name__icontains=search)|Q(user__last_name__icontains=search)|Q(user__email__icontains=search))
         if event:
             students_id = [x.student_id for x in JobFairAttendance.objects.filter(event_id=event)]
-            print(f"\033[92m count students_id ** {len(students_id)}  \033[0m")
-            print(f"\033[92m 3 student-list - get_queryset : {time.time() - start} \033[0m")
-            return queryset.filter(id__in=students_id).order_by('user__first_name')
-        print(f"\033[92m 4 student-list - get_queryset : {time.time() - start} \033[0m")
+            return queryset.filter(id__in=students_id)
         # queryset = Student.objects.all().order_by('user__first_name')
         
         return queryset
     def get_context_data(self, **kwargs):
-        start = time.time()
         context = super().get_context_data(**kwargs)
         context['total_students'] = Student.objects.count()
         event = self.request.GET.get('event')
         if event:
             context['event'] = event
             context['total_event_tudents'] = JobFairAttendance.objects.filter(event_id=event).count()
-        print(f"\033[92m 1 student-list - get_context_data : {time.time() - start} \033[0m")
         return context
 
 @csrf_exempt
+@user_passes_test(is_manager)
 def notify_student(request):
     mail_sent = False
     to_mail = request.POST.get('email','')
-    # to_mail = 'ankitamk@gmail.com'
     empty_fields = request.POST.get('empty_fields','')
     subject = 'Notification to complete the profile in Job Recommendation System'
     # message = f"Please add below details to complete your profile in Job Recommendation System :\n\n{empty_fields}\n.\nLogin here to update profile : {settings.LOGIN_URL}"
@@ -1571,7 +1489,7 @@ def notify_student(request):
                 Login here to update your complete profile : https://jrs.spoken-tutorial.org/login/\n
                 """
     try:
-        send_mail(subject=subject,message=message,recipient_list=[to_mail],from_email=settings.EMAIL_HOST_USER,fail_silently=False,)
+        send_mail(subject=subject,message=message,recipient_list=[to_mail],from_email=settings.DEFAULT_FROM_EMAIL,fail_silently=False,)
         mail_sent = True
         user = User.objects.filter(email=to_mail)[0]
         prev = Notifications.objects.filter(user=user).count()
@@ -1580,10 +1498,10 @@ def notify_student(request):
             student = Student.objects.get(user__email=to_mail)
             student.notified_date = datetime.datetime.now()
             student.save()
-        except Exception as e:
-            print(e)
-    except Exception as e:
-        pass
+        except Student.DoesNotExist:
+            pass
+    except Exception:
+        logger.exception('notify_student')
     if mail_sent:
         try:
             f = open(settings.PROFILE_EMAIL_LOG_FILE, "a")
@@ -1608,55 +1526,41 @@ def notify_student(request):
     return HttpResponse("Success!")
 
 def jobs(request, req_user):
-    context={}
-    try:
-        this_user = User.objects.get(email = req_user)
-    except Exception as e:
-        raise e
+    """
+    Interface for the main site: number of jobs for each FOSS as JSON, {"name of the FOSS": number}.
+    Users that are not students or not known get {}.
+
+    Right now as we have less jobs data, sending all jobs.
+    This will be boosting the motivation in the initial level.
+    Later on it can be limited to the jobs the student is eligible for (get_recommended_jobs).
+    """
     foss_counter = defaultdict(int)
-    if this_user.groups.filter(name='STUDENT'):
-        '''
-        Right now as we have less jobs data, sending all jobs.
-        This will be boosting the motivation in the initial level.
-        Later on we can add the filters which are commented.
-        '''
-        jobShortlist = JobShortlist.objects.filter(spk_user=this_user.student.spk_usr_id)
-        job_short_list = get_applied_joblist(this_user.student.spk_usr_id)
-        all_jobs = Job.objects.all()
-        # applied_jobs = [x.job for x in job_short_list]
-        # in_process_jobs = [x.job for x in job_short_list if x.status==JOB_APP_STATUS['RECEIVED_APP']]
-        rejected_jobs = [x.job for x in job_short_list if x.status==JOB_APP_STATUS['REJECTED']]
-        # reccomended_jobs = get_recommended_jobs(this_user.student)
-        # eligible_jobs = reccomended_jobs+applied_jobs
-        # non_eligible_jobs = list(set(all_jobs).difference(set(eligible_jobs)))
-        eligible_jobs = list(set(all_jobs).difference(set(rejected_jobs)))
-        for jobs in all_jobs:
-            foss_list = get_foss(jobs.foss)
+    if User.objects.filter(email=req_user, groups__name='STUDENT').exists():
+        names = dict(FossCategory.objects.values_list('id','foss'))
+        for value in Job.objects.values_list('foss',flat=True):
+            foss_list = get_foss(value,names)
             for foss in foss_list:
                 foss_counter[foss] += foss_list.count(foss)
-        # take jobs content and match it with tutorials content
-        context["foss_count"]= foss_counter
     tutdict = json.dumps(foss_counter)
     return HttpResponse(tutdict, content_type='application/json')
 
 
-def get_foss(value):
+def get_foss(value,names):
+    # "0" in a job stands for "any FOSS" and has no name
     if value:
-        foss_ids = list(map(int,value.split(',')))
-        foss = [FossCategory.objects.get(id=x).foss for x in foss_ids]
-        if foss:
-            return foss
+        return [names[x] for x in map(int,value.split(',')) if x in names]
     return []
 
+@user_passes_test(is_manager)
 def check_mail_status(request,id):
     context = {}
-    job = Job.objects.get(id=id)
+    job = get_object_or_404(Job, id=id)
     email_status = ShortlistEmailStatus.objects.filter(job_id=job.id)
     context['job'] = job
     context['email_status'] = email_status
     d = dict()
     for log in email_status:
-        log_file_location=os.path.join(settings.BASE_DIR,log.log_file)
+        log_file_location=os.path.join(settings.EMAIL_LOG_FILE,os.path.basename(log.log_file))
         try:
             file = open(log_file_location)
             csvreader = csv.reader(file)
@@ -1666,44 +1570,47 @@ def check_mail_status(request,id):
                 rows.append(row)
             file.close()
             d[log] = rows
-        except Exception as e:
-            print(f"{e}")
+        except FileNotFoundError:
+            pass
         context['log'] = d
     return render(request,'emp/mail_status.html',context)
 
 @csrf_exempt
+@require_POST
 def update_jobfair_student_status(request):
-    # data = {}
-    if request.method == 'POST':
-        try:
-            data = json.loads(request.body)
-            jobfair_id = data['jobfair_id']
-            email = data['email']
-            enrolled = data['enrolled']#ToDo - if we give unenroll option later
-            student = Student.objects.get(user__email=email)
-            jobfair = JobFair.objects.get(id=jobfair_id)
-            JobFairAttendance.objects.create(event=jobfair.event,student=student)
-            return JsonResponse({'message': 'Student enrolled successfully.'}, status=200)
-        except Exception as e:
-            print(f"Exception : {e}")
-            return JsonResponse({'error': 'Error occured while enrolling.'}, status=400)
-        
+    student = getattr(request.user, 'student', None) # everybody can only enroll himself
+    try:
+        data = json.loads(request.body)
+        jobfair_id = data['jobfair_id']
+        enrolled = data['enrolled']#ToDo - if we give unenroll option later
+        if not student:
+            return JsonResponse({'error': 'Error occured while enrolling.'}, status=403)
+        jobfair = JobFair.objects.get(id=jobfair_id)
+        JobFairAttendance.objects.create(event=jobfair.event,student=student)
+        return JsonResponse({'message': 'Student enrolled successfully.'}, status=200)
+    except Exception:
+        logger.exception('update_jobfair_student_status')
+        return JsonResponse({'error': 'Error occured while enrolling.'}, status=400)
 
+
+@user_passes_test(is_manager)
 def get_applicants_details(request, job_id):
-    students = User.objects.filter(id__lte=1000)
-    student_ids = JobShortlist.objects.filter(job_id = job_id).values_list('student_id', flat=True)
+    # in the order of application
+    student_ids = list(dict.fromkeys(JobShortlist.objects.filter(job_id = job_id).order_by('id').values_list('student_id', flat=True)))
     jrs_students = Student.objects.filter(id__in=student_ids).prefetch_related('education', 'projects').select_related('user')
+    position = {x: n for n, x in enumerate(student_ids)}
+    jrs_students = sorted(jrs_students, key=lambda x: position[x.id])
 
     #dictionary : key = spk_student_id, value = student profile
     d = {}
-    spk_student_ids = []
+    spk_student_ids = {} # key = spk_student_id, value = email in the job site (key of d)
     scheme = request.scheme  # 'http' or 'https'
     domain = request.get_host()
     full_domain = f"{scheme}://{domain}"
 
     student_emails = []
     for item in jrs_students:
-        spk_student_ids.append(item.spk_student_id)
+        spk_student_ids[item.spk_student_id] = item.user.email
         student_emails.append(item.user.email)
         # d[item.spk_student_id] = {
         d[item.user.email] = {
@@ -1730,10 +1637,10 @@ def get_applicants_details(request, job_id):
 
         }
 
-    sm = StudentMaster.objects.filter(student_id__in=spk_student_ids).select_related('student', 'student__user', 'batch', 'batch__academic', 'batch__academic__state', 'batch__academic__city','batch__department','batch__academic__institution_type' )
+    sm = StudentMaster.objects.filter(student_id__in=list(spk_student_ids)).order_by('id').select_related('student', 'student__user', 'batch', 'batch__academic', 'batch__academic__state', 'batch__academic__city','batch__department','batch__academic__institution_type' )
     
     for item in sm:
-        key = item.student.user.email
+        key = spk_student_ids[item.student_id]
         d[key]['gender'] = item.student.gender
         d[key]['institution'] = item.batch.academic.institution_name
         d[key]['institution_state'] = item.batch.academic.state.name
@@ -1754,8 +1661,7 @@ def get_applicants_details(request, job_id):
     
     mdl_user_ids = [x['id'] for x in mdl_users]
     grades = MdlQuizGrades.objects.filter(userid__in=mdl_user_ids)
-    quiz_ids = [ x.quiz for x in grades]
-    
+    quiz_ids = { x.quiz for x in grades}
 
     quizes = MdlQuiz.objects.using('moodle').filter(id__in=quiz_ids).values('id', 'name')
     q = {} # key: quiz id, val : quiz name
@@ -1763,31 +1669,17 @@ def get_applicants_details(request, job_id):
         q[item['id']] = item['name']
 
 
-    g = {} #key: moodle user id, val: quiz name + grade
+    g = defaultdict(set) #key: moodle user id, val: quiz name + grade
     for item in grades:
-        key = item.userid.id
-        if key in g.keys():
-            val = g[item.userid.id]
-            if len(val) !=0 :
-                g[key] = val.append(f"{q[item.quiz]} : {item.grade}")
-                g[key] = val + [f"{q[item.quiz]} : {item.grade}"]
-            else:
-                g[key] = [f"{q[item.quiz]} : {item.grade}"]
-        else:
-            g[key] = [f"{q[item.quiz]} : {item.grade}"]
+        g[item.userid_id].add(f"{q.get(item.quiz, '-')} : {item.grade}")
 
-    for key, val in g.items():
-        # print(f"\033[95m g key : ****** {type(key)} \033[0m")
-        # print(f"\033[95m key : ****** {val} \033[0m")
-        
-        try:
-            new_key = f"{m[key]}"
-            val = set(val)
-            d[new_key]['grades'] = "\n".join(val)
-        except Exception as e:
-            print(f"\033[91m exception : {e} \033[0m")
-            # d[m[new_key]]['grades'] = ""
-        
+    # the addresses in Moodle may be written with other capital letters
+    keys = { email.lower(): email for email in d }
+    for mdl_user_id, val in g.items():
+        key = keys.get(m[mdl_user_id].lower())
+        if key:
+            d[key]['grades'] = "\n".join(sorted(val))
+
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = "Job 1"
@@ -1799,17 +1691,13 @@ def get_applicants_details(request, job_id):
                 'projects',  'about', 'address 1', 'grades']
     ws.append(columns)
    
-    for key, value in d.items():
-        try:
-            ws.append([value['name'], value['email'], value['alternate_email'], value['phone'], value['gender'], 
-                    value['department'], value['admission_year'], value['institution'], value['institution_type'], value['institution_state'], value['institution_city'],
-                    value['github'], value['linkedin'], value['resume'], value['certifications'],
-                    value['projects'], value['about'], value['address 1'], value['grades']])
-        except Exception as e:
-            print(f"\033[91m error : {value['alternate_email']} \033[0m")
-            print(e)
-            ws.append([f"Error for fetching data for spoken student id : {key}, {value['alternate_email']}"])
-    
+    for value in d.values():
+        # control characters are not allowed in a sheet
+        ws.append([ILLEGAL_CHARACTERS_RE.sub('', value[c]) if isinstance(value[c], str) else value[c] for c in columns])
+        for cell in ws[ws.max_row]:
+            if cell.data_type == 'f':
+                cell.data_type = 's' # text of a student that begins with "=" is no formula
+
     response = HttpResponse(content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
     response['Content-Disposition'] = 'attachment; filename=students.xlsx'
 

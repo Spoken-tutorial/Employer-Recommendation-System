@@ -371,7 +371,7 @@
 <script>
   // Replace the <textarea id="editor1"> with a CKEditor
   // instance, using default configuration.
-  CKEDITOR.replace( 'f_message' );
+  CKEDITOR.replace( 'f_message', {versionCheck: false, removePlugins: 'exportpdf'} );
 </script>
 
 {% endblock %}

@@ -6,6 +6,7 @@ from django.conf import settings
 import os
 from django.core.exceptions import ValidationError
 from smtplib import SMTPException, SMTPServerDisconnected
+import time
 from django.core.mail import BadHeaderError
 
 def send_mail_shortlist(subject,message,emails,job):
@@ -27,7 +28,6 @@ def send_mail_shortlist(subject,message,emails,job):
 	log_file_location=os.path.join(settings.EMAIL_LOG_FILE,log_file_name)
 	log_file=open(log_file_location, "w+")
 	for email in students_email:
-		print(email)
 		# mail = EmailMultiAlternatives(subject,message,from_host,students_email,headers = {"Content-type" : "text/html"})
 		mail = EmailMultiAlternatives(subject,message,from_host,[email],headers = {"Content-type" : "text/html"})
 		try:
@@ -53,6 +53,5 @@ def send_mail_shortlist(subject,message,emails,job):
 		except SMTPServerDisconnected as disconnect:
 			log_file.write(email+','+str(0)+','+str('Failed to connect to SMTP server.')+'\n')
 			errors+=1
-	print("Total: "+ str(sent+errors)+"\n"+ "Sent: " +str(sent)+"\n"+"Errors: "+ str(errors))
 	log_file.close()
 	return len(students_email), sent, errors, log_file_name

@@ -209,16 +209,16 @@ class Department(models.Model):
         db_table = 'events_department'
 
 class TrainingRequest(models.Model):
-    training_planner = models.BigIntegerField()
+    training_planner = models.BigIntegerField(db_column='training_planner_id')
     # training_planner = models.ForeignKey(TrainingPlanner, on_delete=models.PROTECT )
     department = models.ForeignKey(Department, on_delete=models.PROTECT )
     sem_start_date = models.DateField()
     training_start_date = models.DateField(default=datetime.now)
     training_end_date = models.DateField(default=datetime.now)
     # course = models.ForeignKey(CourseMap, on_delete=models.PROTECT )
-    course = models.BigIntegerField()
+    course = models.BigIntegerField(db_column='course_id')
     # batch = models.ForeignKey(StudentBatch, null = True, on_delete=models.PROTECT )
-    batch = models.BigIntegerField()
+    batch = models.BigIntegerField(db_column='batch_id')
     participants = models.PositiveIntegerField(default=0)
     course_type = models.PositiveIntegerField(default=None)
   #status = models.BooleanField(default=False)

@@ -1,7 +1,3 @@
-from distutils.log import error
-import django
-
-
 from django.contrib.auth.backends import ModelBackend
 from django.contrib.auth.models import User
 from spoken.models import SpokenUser
@@ -36,11 +32,14 @@ class SpokenStudentBackend(ModelBackend):
                 else:
                     return None
             else:#check spk password; spk, ilw
-                sp_user = SpokenUser.objects.get(email=email)
+                sp_user = spk_user_of(jrs_user)
+                if not sp_user: # deleted there, or another address since then
+                    messages.add_message(request,messages.ERROR,"The email is not registered with Spoken Tutorial.")
+                    return None
                 if check_password(password, sp_user.password): #For spk students & ilw
                     return jrs_user
                 else:
-                    messages.add_message(request,messages.INFO,"Please enter correct password. Password should be same as Spoken Tuttorial login.")
+                    messages.add_message(request,messages.INFO,"Please enter correct password. Password should be same as Spoken Tutorial login.")
                     return None
         else:#new user; first time login
             sp_user = is_spk_user(email)
@@ -48,6 +47,8 @@ class SpokenStudentBackend(ModelBackend):
                 if check_password(password, sp_user.password):
                     if is_hr_manager(sp_user):
                         jrs_user = create_jrs_user(sp_user)
+                        if not jrs_user:
+                            return None
                         create_hr_manager(jrs_user)
                         return jrs_user
                     else:
@@ -56,6 +57,8 @@ class SpokenStudentBackend(ModelBackend):
                         is_ilw = is_ILW(sp_user)
                         if is_student_role or is_student_record or is_ilw:
                             jrs_user = create_jrs_user(sp_user)
+                            if not jrs_user:
+                                return None
                             create_student(sp_user,jrs_user,is_student_role,is_student_record,is_ilw)
                             # if is_ilw:
                             #     create_ilw_student_role(jrs_user)

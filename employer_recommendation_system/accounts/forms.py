@@ -1,11 +1,14 @@
 from django.contrib.auth.forms import UserCreationForm, AuthenticationForm
 from django.contrib.auth import get_user_model
-from django.contrib.auth.hashers import make_password
+from django.contrib.auth.hashers import check_password
 from django import forms
+import logging
 from spoken.models import SpokenStudent, Participant, Profile
 from moodle.models import MdlUser
 
 from spoken.models import SpokenUser
+
+logger = logging.getLogger(__name__)
 
 class RegisterForm(UserCreationForm):   #form for employer registration
 	class Meta:
@@ -45,10 +48,12 @@ class PasswordResetForm(forms.Form):
 					#create spoken user with email
 					error = 1
 					err_msg = f"{email} does not exist in Spoken Tutorial & Online Test Portal."
-		except Exception as e:
-			print(e)
+		except Exception:
+			logger.exception('PasswordResetForm')
+			err_msg = "The password could not be reset. Please try again later."
 		if error:
 			raise forms.ValidationError( err_msg )
+		return email
 
 class ChangePasswordForm(forms.Form):
 	old_password = forms.CharField(widget=forms.PasswordInput())
@@ -58,14 +63,16 @@ class ChangePasswordForm(forms.Form):
 	userid = forms.CharField()
 
 	def clean(self):
-		profile = Profile.objects.get(user_id = self.cleaned_data['userid'],confirmation_code=self.cleaned_data['code'])
+		userid = self.cleaned_data.get('userid','')
+		profile = None
+		if userid.isdecimal():
+			profile = Profile.objects.filter(user_id = userid,confirmation_code=self.cleaned_data.get('code','')).first()
+		if not profile:
+			raise forms.ValidationError("The password could not be changed. Please open this page again.")
 		user = profile.user
-		p1 = self.cleaned_data['old_password']
-		
+
 		if 'old_password' in self.cleaned_data:
-			pwd = make_password(self.cleaned_data['old_password'])
-			if pwd != user.password:
-			# if not user.check_password(self.cleaned_data['old_password']):
+			if not check_password(self.cleaned_data['old_password'], user.password):
 				raise forms.ValidationError("Old password did not match")
 		new_password = self.cleaned_data.get('new_password')
 		confirm_new_password = self.cleaned_data.get('confirm_new_password')

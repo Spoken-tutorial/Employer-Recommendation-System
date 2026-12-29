@@ -5,14 +5,16 @@ from emp.models import Student
 from django.contrib.auth.models import Group
 from django.contrib import messages
 import datetime
-from django.contrib.auth.hashers import make_password
+import logging
+
+logger = logging.getLogger(__name__)
 
 def create_jrs_user(sp_user):
     try:
         user = User(username=sp_user.email,email=sp_user.email,first_name=sp_user.first_name,last_name=sp_user.last_name,is_active=sp_user.is_active)
         user.save()
-    except Exception as e:
-        print(e)
+    except Exception:
+        logger.exception('create_jrs_user')
         return None
     return user
 
@@ -65,19 +67,3 @@ def fetch_ilw_scores(student):
     except:
         pass
     return scores
-
-def create_mdl_user_in_jrs(mdluser,password):
-    try:
-        spk_user = SpokenUser.objects.create(email=mdluser.email,username=mdluser.username,password=password,
-        is_active=True,is_superuser=0,is_staff=0,date_joined=datetime.now(),first_name=mdluser.firstname,last_name=mdluser.lastname)
-        spk_user.password = make_password(password)
-        spk_user.save()
-    except Exception as e:
-        print(e)
-        return None
-    spk_student = SpokenStudent.objects.create(user=spk_user,verified=1,error=0)
-    jrs_user = create_jrs_user(spk_user)
-    jrs_student = create_student(spk_user,jrs_user,False)
-    return jrs_user
-
-

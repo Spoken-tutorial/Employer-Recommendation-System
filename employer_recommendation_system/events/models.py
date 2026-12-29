@@ -37,7 +37,6 @@ class Event(models.Model):
     description = RichTextField(null=True,blank=True,verbose_name="Event Description")
 
     def get_absolute_url(self):
-        print(" ****************** GETIING ABSOLUTE URL ****************** ")
         return reverse('event-detail', kwargs={'pk': self.id})
 
     def __str__(self):
